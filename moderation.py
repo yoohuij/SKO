@@ -1,10 +1,42 @@
 """Server moderation for registered SKO managers."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 import discord
 from discord import app_commands
 
 UNITS = {"초": 1, "분": 60, "시간": 3600, "일": 86400}
 PERMISSIONS = {"탐아": "moderate_members", "밴": "ban_members", "추방": "kick_members"}
+
+
+KST = timezone(timedelta(hours=9))
+
+
+def punishment_embed(mention, when, timeout_seconds=None):
+    timeout = timeout_seconds is not None
+    message = "잠시 휴식하러 떠났습니다." if timeout else "세상을 떠났습니다."
+    lines = [f"# {mention}(이)가 {message}", ""]
+    if timeout:
+        hours, remainder = divmod(timeout_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        lines.append(f"타임아웃 시간 : {hours:02d}:{minutes:02d}:{seconds:02d}")
+    lines.extend([f"처벌 시간 : {when.astimezone(KST):%Y-%m-%d. %H:%M:%S}", "",
+                  f"-# {discord.utils.format_dt(when, style='R')}"])
+    return discord.Embed(description="\n".join(lines), colour=0xFF0000)
+
+
+async def announce(i, embed):
+    # Keep errors private even when the moderation action has already succeeded.
+    try:
+        if i.channel is None:
+            await i.edit_original_response(content="제재는 완료됐지만 알림 채널을 찾지 못했습니다.")
+            return
+        await i.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        await i.edit_original_response(content="제재는 완료됐지만 알림 전송에 실패했습니다. 메시지 보내기와 링크 첨부 권한을 확인해 주세요.")
+        return
+    try:
+        await i.delete_original_response()
+    except discord.HTTPException:
+        pass
 
 
 def install(bot, authorized):
@@ -26,6 +58,7 @@ def install(bot, authorized):
             return await reject("대상의 최고 역할이 SKO와 같거나 더 높습니다.")
         if i.user.id != guild.owner_id and target.top_role >= i.user.top_role:
             return await reject("본인보다 역할이 낮은 멤버만 제재할 수 있습니다.")
+        seconds = None
         duration = ""
         if action == "탐아":
             seconds = amount * UNITS.get(unit, 0)
@@ -36,23 +69,25 @@ def install(bot, authorized):
             duration = f"{amount}{unit} "
         await i.response.defer(ephemeral=True)
         reason = f"SKO /{action} {duration}· 실행자 ID {i.user.id}"
+        if not authorized(i):
+            await i.edit_original_response(content="관리자 권한이 해제되어 중단했습니다.")
+            return
         try:
-            if not authorized(i):
-                result = "관리자 권한이 해제되어 중단했습니다."
+            if action == "탐아":
+                await target.timeout(timedelta(seconds=seconds), reason=reason)
+            elif action == "밴":
+                await guild.ban(target, delete_message_seconds=0, reason=reason)
             else:
-                if action == "탐아":
-                    await target.timeout(timedelta(seconds=seconds), reason=reason)
-                elif action == "밴":
-                    await guild.ban(target, delete_message_seconds=0, reason=reason)
-                else:
-                    await guild.kick(target, reason=reason)
-                result = f"{target.mention} · {duration}{'타임아웃' if action == '탐아' else action} 완료"
+                await guild.kick(target, reason=reason)
         except discord.Forbidden:
             result = "SKO의 권한과 역할 순위를 확인해 주세요."
         except discord.NotFound:
             result = "대상 멤버를 찾을 수 없습니다."
         except discord.HTTPException as exc:
             result = f"Discord 요청 실패 (오류 코드 {exc.code})"
+        else:
+            await announce(i, punishment_embed(target.mention, discord.utils.utcnow(), seconds))
+            return
         await i.followup.send(result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.tree.command(name="탐아", description="멤버에게 최대 28일까지 타임아웃을 적용합니다.")

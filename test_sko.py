@@ -108,7 +108,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         guild = Obj(id=26, owner_id=30, me=Obj(id=31, top_role=8, guild_permissions=permissions),
                     ban=AsyncMock(), kick=AsyncMock())
         actor = Obj(id=32, top_role=5)
-        i = Obj(guild=guild, user=actor, response=AsyncMock(), followup=AsyncMock())
+        i = Obj(guild=guild, user=actor, response=AsyncMock(), followup=AsyncMock(),
+                channel=AsyncMock(), delete_original_response=AsyncMock(), edit_original_response=AsyncMock())
         m = Obj(guild=guild, id=33, mention="<@33>", top_role=1, bot=False,
                 guild_permissions=Obj(administrator=False), timeout=AsyncMock())
         cmd = lambda name: bot.bot.tree.get_command(name).callback
@@ -135,6 +136,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             permissions.kick_members = True
             await cmd("탐아")(i, m, 29, "일")
             m.timeout.assert_not_awaited()
+            i.channel.send.assert_not_awaited()
             for unit, n, seconds in [("초",1,1),("분",2,120),("시간",2,7200),("일",28,2419200)]:
                 await cmd("탐아")(i, m, n, unit)
                 self.assertEqual(m.timeout.await_args.args[0].total_seconds(), seconds)
@@ -142,8 +144,27 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             await cmd("추방")(i, m)
             self.assertEqual(guild.ban.await_args.kwargs["delete_message_seconds"], 0)
             guild.kick.assert_awaited_once()
+            self.assertEqual(i.channel.send.await_count, 6)
+            for index, call in enumerate(i.channel.send.await_args_list):
+                embed = call.kwargs["embed"]
+                self.assertEqual(embed.colour.value, 0xFF0000)
+                self.assertEqual("타임아웃 시간" in embed.description, index < 4)
+                self.assertIn("잠시 휴식하러" if index < 4 else "세상을 떠났습니다.", embed.description)
+            i.channel.send.side_effect = discord.Forbidden(Obj(status=403, reason="Forbidden"), "Denied")
+            await cmd("추방")(i, m)
+            i.edit_original_response.assert_awaited_once()
+            self.assertEqual(guild.kick.await_count, 2)
         finally:
             bot.set_bot_administrator(26, 32, False)
+
+    def test_punishment_format(self):
+        from moderation import punishment_embed
+        stamp = datetime(2026, 12, 16, 12, 47, tzinfo=timezone.utc)
+        text = punishment_embed("<@33>", stamp, 93784).description
+        self.assertEqual(text, "# <@33>(이)가 잠시 휴식하러 떠났습니다.\n\n"
+                         "타임아웃 시간 : 26:03:04\n처벌 시간 : 2026-12-16. 21:47:00\n\n"
+                         f"-# <t:{int(stamp.timestamp())}:R>")
+        self.assertIn("672:00:00", punishment_embed("<@33>", stamp, 28*86400).description)
 
     def test_interval(self):
         self.assertEqual(bot.settings.delay(123), 0.1)
