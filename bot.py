@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+import settings_panel
 import antiraid
 import member_logs
 
@@ -92,16 +93,7 @@ def is_suspended(user_id: int) -> bool:
 
 
 def can_use_notice_admin(interaction: discord.Interaction) -> bool:
-    if is_suspended(interaction.user.id):
-        return False
-    return (
-        interaction.guild is not None
-        and (
-            interaction.user.id == bot.application_owner_id
-            or interaction.user.id == interaction.guild.owner_id
-            or is_bot_administrator(interaction.guild.id, interaction.user.id)
-        )
-    )
+    return interaction.guild is not None and is_bot_administrator(interaction.guild.id, interaction.user.id)
 
 
 def is_owner(interaction: discord.Interaction) -> bool:
@@ -133,8 +125,10 @@ def make_mention_pages(members: list[discord.Member]) -> list[str]:
     return pages
 
 
-async def send_direct_notice(member: discord.Member, notice: str) -> bool | None:
+async def send_direct_notice(member: discord.Member, notice: str, interaction: discord.Interaction) -> bool | None:
     for attempt in range(NOTICE_RETRY_COUNT):
+        if not can_use_notice_admin(interaction):
+            raise PermissionError("공지 관리자 권한이 해제되었습니다.")
         if member.id in get_notice_exemptions(member.guild.id):
             return None
         try:
@@ -197,7 +191,7 @@ class NoticeModal(discord.ui.Modal, title="공지 작성"):
 @app_commands.guild_only()
 async def open_notice(interaction: discord.Interaction) -> None:
     if not can_use_notice_admin(interaction):
-        await interaction.response.send_message("공지 봇 관리자 권한이 필요합니다.", ephemeral=True)
+        await interaction.response.send_message("SKO 관리자로 등록된 사람만 DM을 보낼 수 있습니다.", ephemeral=True)
         return
     await interaction.response.send_modal(NoticeModal())
 
@@ -207,7 +201,7 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         await interaction.response.send_message("서버에서만 사용할 수 있습니다.", ephemeral=True)
         return
     if not can_use_notice_admin(interaction):
-        await interaction.response.send_message("공지 봇 관리자 권한이 필요합니다.", ephemeral=True)
+        await interaction.response.send_message("SKO 관리자로 등록된 사람만 DM을 보낼 수 있습니다.", ephemeral=True)
         return
     if len(내용) > NOTICE_CONTENT_LIMIT:
         await interaction.response.send_message(
@@ -215,7 +209,34 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         )
         return
 
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild_id = interaction.guild.id
+    if guild_id in active_notices:
+        await interaction.response.send_message("이미 공지를 발송 중입니다.", ephemeral=True)
+        return
+    active_notices.add(guild_id)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await deliver_notice(interaction, 내용)
+    finally:
+        active_notices.discard(guild_id)
+
+
+async def notice_result(interaction, embed):
+    if not interaction.is_expired():
+        try:
+            await interaction.followup.send(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        except discord.NotFound:
+            pass
+    if can_use_notice_admin(interaction):
+        try:
+            await interaction.user.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            print("공지 결과 전달 실패")
+
+
+async def deliver_notice(interaction, 내용):
+    stopped = False
     sent_count = 0
     failed_members: list[discord.Member] = []
     total_members = 0
@@ -229,9 +250,15 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         if member.id in excluded:
             exempt_count += 1
             continue
-        total_members += 1
+        if total_members:
+            await asyncio.sleep(settings.delay(interaction.guild.id))
         notice = f"# [SKO 공지]\n\n{내용}\n\n-# 공지 DM입니다 {member.mention}"
-        result = await send_direct_notice(member, notice)
+        try:
+            result = await send_direct_notice(member, notice, interaction)
+        except PermissionError:
+            stopped = True
+            break
+        total_members += 1
         if result is None:
             total_members -= 1
             exempt_count += 1
@@ -240,12 +267,11 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         else:
             failed_members.append(member)
 
-        await asyncio.sleep(0.1)
 
     failed_count = len(failed_members)
     mention_pages = make_mention_pages(failed_members)
     for page_number, mention_page in enumerate(mention_pages, start=1):
-        embed = discord.Embed(title="공지 DM 전송 결과", colour=discord.Colour.green())
+        embed = discord.Embed(title="관리자 권한 해제로 발송 중단" if stopped else "공지 DM 전송 결과", colour=discord.Colour.green())
         embed.add_field(name="전체 인원", value=f"{total_members}명", inline=True)
         embed.add_field(name="성공 인원", value=f"{sent_count}명", inline=True)
         embed.add_field(name="실패 인원", value=f"{failed_count}명", inline=True)
@@ -253,12 +279,7 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         embed.add_field(name="실패 인원 멘션", value=mention_page, inline=False)
         if len(mention_pages) > 1:
             embed.set_footer(text=f"실패 목록 {page_number}/{len(mention_pages)}")
-        await interaction.followup.send(
-            embed=embed,
-            ephemeral=True,
-
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await notice_result(interaction, embed)
 
 
 async def exception_permission(interaction: discord.Interaction) -> bool:
@@ -379,10 +400,12 @@ async def on_ready():
     print(f"SKO 로그인 완료: {bot.user}")
 
 
+active_notices = set()
 initialize()
 bot.tree.add_command(admin_group)
 antiraid_feature = antiraid.install(bot, database, is_owner)
 member_logs.install(bot, database, is_owner)
+settings = settings_panel.install(bot, database)
 
 
 if __name__ == "__main__":
