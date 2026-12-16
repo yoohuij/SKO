@@ -26,7 +26,7 @@ def tearDownModule():
 class Checks(unittest.IsolatedAsyncioTestCase):
     def test_commands(self):
         names = {c.name for c in bot.bot.tree.get_commands()}
-        self.assertEqual(names, {"설정패널", "공지", "예외설정", "예외목록", "관리자", "입퇴장로그생성", "저장", "세팅", "해결"})
+        self.assertEqual(names, {"탐아", "밴", "추방", "설정패널", "공지", "예외설정", "예외목록", "관리자", "입퇴장로그생성", "저장", "세팅", "해결"})
         for command in bot.bot.tree.get_commands():
             command.to_dict(bot.bot.tree)
 
@@ -66,12 +66,16 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot.settings.allowed(server, "관리자"))
         panel = Panel(bot.settings, owner)
         for section in bot.settings.sections(owner):
-            panel.build(owner, section)
+            panel.section = section
+            panel.build()
             self.assertTrue(panel.to_components())
-        panel.build(owner, "관리자")
-        picker = next(x for x in panel.children if isinstance(x, discord.ui.UserSelect))
+        panel.section = "관리자"
+        panel.build()
+        picker = next(x for x in panel.walk_children() if isinstance(x, discord.ui.UserSelect))
         picker._values = [Obj(id=92, bot=False)]
         await picker.callback(owner)
+        self.assertFalse(bot.can_use_notice_admin(person))
+        await panel.apply(owner)
         self.assertTrue(bot.can_use_notice_admin(person))
         self.assertEqual(bot.settings.sections(person), [INTERVAL])
         self.assertFalse(await panel.interaction_check(person))
@@ -81,12 +85,65 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         bot.antiraid_feature.suspended.add((9, 92))
         self.assertFalse(bot.can_use_notice_admin(person))
         bot.antiraid_feature.suspended.clear()
-        remove = next(x for x in panel.children if x.row == 2)
-        remove._values = ["92"]
-        await remove.callback(owner)
+        def reopen():
+            view = Panel(bot.settings, owner)
+            view.section = "관리자"
+            view.build()
+            return view
+        for cancel in (True, False):
+            panel = reopen()
+            remove = next(x for x in panel.walk_children() if getattr(x, "label", None) == "✕")
+            await remove.callback(owner)
+            if cancel:
+                await panel.cancel(owner)
+                self.assertTrue(bot.can_use_notice_admin(person))
+            else:
+                await panel.apply(owner)
         await bot.send_notice(person, "권한 회수 후 제출")
         person.response.defer.assert_not_awaited()
         self.assertFalse(bot.can_use_notice_admin(person))
+
+    async def test_moderation(self):
+        permissions = Obj(kick_members=True, ban_members=True, moderate_members=True)
+        guild = Obj(id=26, owner_id=30, me=Obj(id=31, top_role=8, guild_permissions=permissions),
+                    ban=AsyncMock(), kick=AsyncMock())
+        actor = Obj(id=32, top_role=5)
+        i = Obj(guild=guild, user=actor, response=AsyncMock(), followup=AsyncMock())
+        m = Obj(guild=guild, id=33, mention="<@33>", top_role=1, bot=False,
+                guild_permissions=Obj(administrator=False), timeout=AsyncMock())
+        cmd = lambda name: bot.bot.tree.get_command(name).callback
+        self.assertIsNone(bot.bot.tree.get_command("타임아웃"))
+        for name in ("밴", "추방"):
+            await cmd(name)(i, m)
+        await cmd("탐아")(i, m, 1, "일")
+        guild.ban.assert_not_awaited()
+        guild.kick.assert_not_awaited()
+        m.timeout.assert_not_awaited()
+        bot.set_bot_administrator(26, 32, True)
+        try:
+            for uid in (30, 31, 32):
+                m.id = uid
+                await cmd("밴")(i, m)
+            m.id = 33
+            m.top_role = 5
+            await cmd("밴")(i, m)
+            guild.ban.assert_not_awaited()
+            m.top_role = 1
+            permissions.kick_members = False
+            await cmd("추방")(i, m)
+            guild.kick.assert_not_awaited()
+            permissions.kick_members = True
+            await cmd("탐아")(i, m, 29, "일")
+            m.timeout.assert_not_awaited()
+            for unit, n, seconds in [("초",1,1),("분",2,120),("시간",2,7200),("일",28,2419200)]:
+                await cmd("탐아")(i, m, n, unit)
+                self.assertEqual(m.timeout.await_args.args[0].total_seconds(), seconds)
+            await cmd("밴")(i, m)
+            await cmd("추방")(i, m)
+            self.assertEqual(guild.ban.await_args.kwargs["delete_message_seconds"], 0)
+            guild.kick.assert_awaited_once()
+        finally:
+            bot.set_bot_administrator(26, 32, False)
 
     def test_interval(self):
         self.assertEqual(bot.settings.delay(123), 0.1)

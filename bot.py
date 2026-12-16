@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+import moderation
 import settings_panel
 import antiraid
 import member_logs
@@ -406,6 +407,7 @@ bot.tree.add_command(admin_group)
 antiraid_feature = antiraid.install(bot, database, is_owner)
 member_logs.install(bot, database, is_owner)
 settings = settings_panel.install(bot, database)
+moderation.install(bot, can_use_notice_admin)
 
 
 if __name__ == "__main__":
